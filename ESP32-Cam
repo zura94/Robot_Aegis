@@ -1,0 +1,391 @@
+/*
+  ESP32-CAM Live Monitor - Single File (Siap Upload)
+  Board : AI Thinker ESP32-CAM
+  Mode  : Klien WiFi (terhubung ke Access Point / Hotspot offline)
+*/
+
+#include "esp_camera.h"
+#include <WiFi.h>
+#include "esp_wifi.h"
+#include "esp_http_server.h"
+#include <lwip/sockets.h>
+
+// ===================== 1. PENGATURAN HOTSPOT / ACCESS POINT =====================
+const char* AP_TARGET_SSID = "NAMA_HOTSPOT_ANDA";     // Ganti dengan nama WiFi AP
+const char* AP_TARGET_PASS = "PASSWORD_HOTSPOT_ANDA"; // Ganti dengan password WiFi AP
+
+// IP Statis ESP32-CAM (sesuaikan dengan jaringan Access Point Anda):
+// - Hotspot Android : IP (192, 168, 43, 50) | GW (192, 168, 43, 1)
+// - Hotspot iPhone  : IP (172, 20, 10, 50)  | GW (172, 20, 10, 1)
+// - Router WiFi     : IP (192, 168, 1, 50)   | GW (192, 168, 1, 1)
+IPAddress STA_IP(192, 168, 43, 50);
+IPAddress STA_GW(192, 168, 43, 1);
+IPAddress STA_MASK(255, 255, 255, 0);
+
+// ===================== 2. PENGATURAN KAMERA =====================
+int TARGET_FPS = 10;                                  // 1 - 30 fps
+const framesize_t DEFAULT_FRAMESIZE = FRAMESIZE_QVGA; // 320x240
+const int         DEFAULT_QUALITY   = 10;             // 10 terbaik, 63 terendah
+const int         CAMERA_XCLK_HZ    = 10000000;
+const wifi_power_t WIFI_TX_POWER    = WIFI_POWER_19_5dBm;
+
+// ===================== 3. PIN AI-THINKER =====================
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+// ===================== 4. HALAMAN WEB (CONFIG & LIVE VIEW) =====================
+const char PAGE_CONFIG[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32-CAM Config</title>
+<style>
+  body { font-family: sans-serif; background: #121212; color: #eee; max-width: 480px; margin: auto; padding: 16px; }
+  h2 { color: #4fc3f7; margin-top: 0; }
+  .card { background: #1e1e1e; padding: 14px; border-radius: 8px; margin-bottom: 12px; }
+  label { display: block; margin: 10px 0 4px; font-size: 14px; color: #bbb; }
+  select, input[type=range] { width: 100%; padding: 6px; border-radius: 4px; background: #2c2c2c; color: #fff; border: 1px solid #444; }
+  .row { display: flex; justify-content: space-between; align-items: center; }
+  .btn { display: block; width: 100%; padding: 12px; background: #0288d1; color: #fff; text-align: center; text-decoration: none; border-radius: 6px; font-weight: bold; margin-top: 16px; box-sizing: border-box; }
+  .stat { font-size: 13px; color: #81c784; }
+</style>
+</head>
+<body>
+  <h2>ESP32-CAM Live Monitor</h2>
+  <div class="card">
+    <div class="row"><span>Sinyal WiFi (RSSI):</span><strong id="rssi" class="stat">-- dBm</strong></div>
+  </div>
+  <div class="card">
+    <label>Resolusi (Framesize)</label>
+    <select id="framesize" onchange="setVar('framesize', this.value)">
+      <option value="5">QVGA (320x240) - Tercepat</option>
+      <option value="6">CIF (400x296)</option>
+      <option value="8">VGA (640x480)</option>
+      <option value="9">SVGA (800x600)</option>
+    </select>
+    <label>Target FPS: <span id="fpsVal">10</span></label>
+    <input type="range" id="fps" min="1" max="30" value="10" oninput="fpsVal.innerText=this.value" onchange="setVar('fps', this.value)">
+    <label>Kualitas JPEG (10 Terbaik - 63 Terendah): <span id="qualVal">10</span></label>
+    <input type="range" id="quality" min="10" max="63" value="10" oninput="qualVal.innerText=this.value" onchange="setVar('quality', this.value)">
+    <label>Brightness: <span id="briVal">0</span></label>
+    <input type="range" id="brightness" min="-2" max="2" value="0" oninput="briVal.innerText=this.value" onchange="setVar('brightness', this.value)">
+    <label>Contrast: <span id="conVal">0</span></label>
+    <input type="range" id="contrast" min="-2" max="2" value="0" oninput="conVal.innerText=this.value" onchange="setVar('contrast', this.value)">
+  </div>
+  <a class="btn" href="/view">Buka Live Video &rarr;</a>
+<script>
+function setVar(v, val) { fetch(/control?var=${v}&val=${val}); }
+function loadStatus() {
+  fetch('/status').then(r => r.json()).then(d => {
+    document.getElementById('framesize').value = d.framesize;
+    document.getElementById('fps').value = d.fps;
+    document.getElementById('fpsVal').innerText = d.fps;
+    document.getElementById('quality').value = d.quality;
+    document.getElementById('qualVal').innerText = d.quality;
+    document.getElementById('brightness').value = d.brightness;
+    document.getElementById('briVal').innerText = d.brightness;
+    document.getElementById('contrast').value = d.contrast;
+    document.getElementById('conVal').innerText = d.contrast;
+    document.getElementById('rssi').innerText = d.rssi + ' dBm';
+  }).catch(()=>{});
+}
+loadStatus();
+setInterval(loadStatus, 3000);
+</script>
+</body>
+</html>
+)rawliteral";
+
+const char PAGE_VIEW[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Live View - ESP32-CAM</title>
+<style>
+  body { margin: 0; background: #000; color: #fff; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; }
+  img { max-width: 100%; max-height: 85vh; object-fit: contain; background: #111; }
+  .bar { position: fixed; top: 0; left: 0; right: 0; background: rgba(0,0,0,0.7); padding: 8px 14px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+  a { color: #4fc3f7; text-decoration: none; font-weight: bold; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <a href="/">&larr; Pengaturan</a>
+    <span id="info">Menghubungkan...</span>
+  </div>
+  <img id="stream" alt="Live Stream">
+<script>
+const img = document.getElementById('stream');
+const info = document.getElementById('info');
+const capUrl = http://${location.hostname}:81/capture;
+let targetFps = 10, frames = 0, lastTime = performance.now();
+
+fetch('/status').then(r => r.json()).then(d => { targetFps = d.fps || 10; }).catch(()=>{});
+
+async function pullFrame() {
+  const t0 = performance.now();
+  try {
+    const res = await fetch(capUrl + '?t=' + Date.now(), { cache: 'no-store' });
+    if (res.ok) {
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const oldUrl = img.src;
+      img.src = url;
+      if (oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+      frames++;
+    }
+  } catch (e) {}
+
+  const now = performance.now();
+  if (now - lastTime >= 1000) {
+    info.innerText = ${frames} FPS | Latensi: ${Math.round(now - t0)} ms;
+    frames = 0;
+    lastTime = now;
+  }
+  const delay = Math.max(5, (1000 / targetFps) - (performance.now() - t0));
+  setTimeout(pullFrame, delay);
+}
+pullFrame();
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ===================== 5. VARIABEL & SERVER HTTP =====================
+static httpd_handle_t main_httpd    = NULL;
+static httpd_handle_t capture_httpd = NULL;
+static volatile uint32_t stat_frames     = 0;
+static volatile uint32_t stat_bytes      = 0;
+static volatile uint32_t last_capture_ms = 0;
+
+int getRssi() {
+  return (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
+}
+
+static esp_err_t onSocketOpen(httpd_handle_t hd, int fd) { return ESP_OK; }
+static void onSocketClose(httpd_handle_t hd, int fd) { close(fd); }
+
+static esp_err_t sendPage(httpd_req_t *req, const char *page) {
+  httpd_resp_set_type(req, "text/html");
+  return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t config_handler(httpd_req_t *req) { return sendPage(req, PAGE_CONFIG); }
+static esp_err_t view_handler(httpd_req_t *req)   { return sendPage(req, PAGE_VIEW); }
+
+static esp_err_t status_handler(httpd_req_t *req) {
+  sensor_t *s = esp_camera_sensor_get();
+  char json[192];
+  int n = snprintf(json, sizeof(json),
+    "{\"framesize\":%u,\"quality\":%u,\"brightness\":%d,\"contrast\":%d,\"fps\":%d,\"rssi\":%d}",
+    s->status.framesize, s->status.quality, s->status.brightness, s->status.contrast,
+    TARGET_FPS, getRssi());
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, json, n);
+}
+
+static esp_err_t control_handler(httpd_req_t *req) {
+  char query[64], var[16], val[8];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "var", var, sizeof(var)) != ESP_OK ||
+      httpd_query_key_value(query, "val", val, sizeof(val)) != ESP_OK) {
+    httpd_resp_send_404(req);
+    return ESP_FAIL;
+  }
+
+  int v = atoi(val);
+  sensor_t *s = esp_camera_sensor_get();
+  int r = -1;
+
+  if      (!strcmp(var, "framesize"))  r = s->set_framesize(s, (framesize_t)v);
+  else if (!strcmp(var, "quality"))    r = s->set_quality(s, v);
+  else if (!strcmp(var, "brightness")) r = s->set_brightness(s, v);
+  else if (!strcmp(var, "contrast"))   r = s->set_contrast(s, v);
+  else if (!strcmp(var, "fps")) {
+    TARGET_FPS = constrain(v, 1, 30);
+    r = 0;
+  }
+
+  if (r < 0) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_send(req, "ok", 2);
+}
+
+static esp_err_t capture_handler(httpd_req_t *req) {
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+  size_t len = fb->len;
+  esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, len);
+  esp_camera_fb_return(fb);
+
+  if (res == ESP_OK) {
+    last_capture_ms = millis();
+    stat_frames++;
+    stat_bytes += len;
+  }
+  return res;
+}
+
+void startServers() {
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.max_uri_handlers  = 8;
+  config.max_open_sockets  = 4;
+  config.lru_purge_enable  = true;
+  config.send_wait_timeout = 3;
+  config.recv_wait_timeout = 3;
+  config.open_fn  = onSocketOpen;
+  config.close_fn = onSocketClose;
+
+  httpd_uri_t uri_config  = { "/",        HTTP_GET, config_handler,  NULL };
+  httpd_uri_t uri_view    = { "/view",    HTTP_GET, view_handler,    NULL };
+  httpd_uri_t uri_status  = { "/status",  HTTP_GET, status_handler,  NULL };
+  httpd_uri_t uri_control = { "/control", HTTP_GET, control_handler, NULL };
+  httpd_uri_t uri_capture = { "/capture", HTTP_GET, capture_handler, NULL };
+
+  config.server_port = 80;
+  if (httpd_start(&main_httpd, &config) == ESP_OK) {
+    httpd_register_uri_handler(main_httpd, &uri_config);
+    httpd_register_uri_handler(main_httpd, &uri_view);
+    httpd_register_uri_handler(main_httpd, &uri_status);
+    httpd_register_uri_handler(main_httpd, &uri_control);
+  }
+
+  config.server_port = 81;
+  config.ctrl_port  += 1;
+  if (httpd_start(&capture_httpd, &config) == ESP_OK) {
+    httpd_register_uri_handler(capture_httpd, &uri_capture);
+  }
+}
+
+// ===================== 6. INISIALISASI KAMERA & WIFI =====================
+bool initCamera() {
+  camera_config_t c = {};
+  c.sccb_i2c_port = -1;
+  c.ledc_channel = LEDC_CHANNEL_0;
+  c.ledc_timer   = LEDC_TIMER_0;
+  c.pin_d0 = Y2_GPIO_NUM;  c.pin_d1 = Y3_GPIO_NUM;
+  c.pin_d2 = Y4_GPIO_NUM;  c.pin_d3 = Y5_GPIO_NUM;
+  c.pin_d4 = Y6_GPIO_NUM;  c.pin_d5 = Y7_GPIO_NUM;
+  c.pin_d6 = Y8_GPIO_NUM;  c.pin_d7 = Y9_GPIO_NUM;
+  c.pin_xclk = XCLK_GPIO_NUM;
+  c.pin_pclk = PCLK_GPIO_NUM;
+  c.pin_vsync = VSYNC_GPIO_NUM;
+  c.pin_href = HREF_GPIO_NUM;
+  c.pin_sccb_sda = SIOD_GPIO_NUM;
+  c.pin_sccb_scl = SIOC_GPIO_NUM;
+  c.pin_pwdn = PWDN_GPIO_NUM;
+  c.pin_reset = RESET_GPIO_NUM;
+  c.xclk_freq_hz = CAMERA_XCLK_HZ;
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size   = DEFAULT_FRAMESIZE;
+  c.jpeg_quality = DEFAULT_QUALITY;
+  c.fb_count     = 2;
+  c.fb_location  = CAMERA_FB_IN_PSRAM;
+  c.grab_mode    = CAMERA_GRAB_LATEST;
+
+  if (!psramFound()) {
+    c.fb_count    = 1;
+    c.fb_location = CAMERA_FB_IN_DRAM;
+  }
+  return esp_camera_init(&c) == ESP_OK;
+}
+
+static void onWiFiEvent(WiFiEvent_t e, WiFiEventInfo_t info) {
+  if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    Serial.printf("\n[WIFI] Tersambung! Buka http://%s\n", WiFi.localIP().toString().c_str());
+  } else if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    WiFi.reconnect();
+  }
+}
+
+void startWiFi() {
+  WiFi.onEvent(onWiFiEvent);
+  WiFi.mode(WIFI_STA);
+  WiFi.config(STA_IP, STA_GW, STA_MASK);
+  WiFi.begin(AP_TARGET_SSID, AP_TARGET_PASS);
+
+  Serial.printf("Menyambung ke [%s]", AP_TARGET_SSID);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(400);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_TX_POWER);
+  WiFi.setAutoReconnect(true);
+}
+
+// ===================== 7. SETUP & LOOP =====================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n=== ESP32-CAM Live Monitor ===");
+
+  if (!initCamera()) {
+    Serial.println("[CAM] Gagal inisialisasi, restart...");
+    delay(1000);
+    ESP.restart();
+  }
+  Serial.println("[CAM] Kamera siap");
+
+  startWiFi();
+  startServers();
+  Serial.printf("Siap! Buka browser: http://%s\n", WiFi.localIP().toString().c_str());
+}
+
+void loop() {
+  static uint32_t lastStat = 0;
+  static uint32_t lastInfo = 0;
+  uint32_t now = millis();
+
+  if (now - lastStat >= 1000) {
+    lastStat = now;
+    uint32_t f = stat_frames;
+    uint32_t b = stat_bytes;
+    stat_frames = 0;
+    stat_bytes  = 0;
+    if (last_capture_ms != 0 && (now - last_capture_ms < 2000)) {
+      Serial.printf("[CAPTURE] %u fps | %u KB/s\n", (unsigned)f, (unsigned)(b / 1024));
+    }
+  }
+
+  if (now - lastInfo >= 5000) {
+    lastInfo = now;
+    Serial.printf("[INFO] Status: %s | IP: %s | RSSI: %d dBm\n",
+                  WiFi.status() == WL_CONNECTED ? "Terhubung" : "Terputus",
+                  WiFi.localIP().toString().c_str(),
+                  getRssi());
+  }
+  delay(1);
+}
